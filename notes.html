@@ -1,0 +1,149 @@
+<!doctype html><meta charset="utf-8"><title>Deadlock UI mod store</title><script>
+// Store page of the Deadlock "Player Notes" UI mod, opened by the game in a hidden HTML panel. Panorama keeps nothing
+// between game launches, this page's browser storage does: it holds the mod's data (one JSON value) on the player's own
+// PC. The page makes no requests.
+//   notes.html#op=get&p=<title prefix>&q=<request id>&have=<version the game holds>
+//   notes.html#op=put&p=..&q=..&ops=<JSON list of changes>
+// The page stays loaded between jobs: the game only changes the part after "#".
+// Answers go back through document.title, one short message at a time: <prefix>{ q, s, f, d }.
+var KEY = "pn_db", PREV_KEY = "pn_db_prev", OLD_KEY = "ddb_db";
+var MAX_MESSAGE = 1000;   // a title over ~1800 characters does not reach the game (quotes in it take two)
+var SPACING_MS = 120;     // time between two titles, so the game sees every one of them
+var queue = [], busy = false, seq = 0, current = null;
+
+// The mod's data and the changes made to it. The same code runs in the game (PN) and in the store page (notes.html);
+// build.py / publish_store.py paste it into both.
+//   marks:   account -> { n: name, h: hero, t: time, r: reason id, rn: the reason's name when marked, c: comment }
+//   reasons: [{ id, name }] in the user's order; an empty name: one of the mod's own, shown in the game's language
+//   on: the mod is switched on; notice: the card at match start; ver: bumped by the store page on every save
+var PN_LIMIT = { name: 32, comment: 200, reasons: 12 };
+
+function pnReasons() {
+	return ["cheater", "toxic", "weak", "other"].map(function (id) { return { id: id, name: "" }; });
+}
+
+function pnEmpty() {
+	return { ver: 0, on: true, notice: true, reasons: pnReasons(), marks: {} };
+}
+
+function pnText(v, max) {
+	return String(v === null || v === undefined ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "").substring(0, max);
+}
+
+function pnCleanReasons(list) {
+	var seen = {}, out = [];
+	(Array.isArray(list) ? list : []).forEach(function (r) {
+		var id = r && String(r.id || "");
+		if (!id || !/^\w{1,24}$/.test(id) || seen["_" + id] || out.length >= PN_LIMIT.reasons) return;
+		seen["_" + id] = 1;
+		out.push({ id: id, name: pnText(r.name, PN_LIMIT.name) });
+	});
+	return out;
+}
+
+function pnCleanMark(m) {
+	return {
+		n: pnText(m.n, 64), h: pnText(m.h, 40), t: Number(m.t) || 0, r: String(m.r || "").replace(/\W/g, "").substring(0, 24),
+		rn: pnText(m.rn, PN_LIMIT.name), c: pnText(m.c, PN_LIMIT.comment)
+	};
+}
+
+// one change: ["mark", acc, entry] / ["unmark", acc] / ["on" | "notice", bool] /
+// ["reasons", the whole new list, names of the reasons it drops { id: name }] (marks keep a dropped reason's name)
+function pnApply(db, op) {
+	if (op[0] === "mark") {
+		if (/^\d+$/.test(op[1]) && op[2]) db.marks[op[1]] = pnCleanMark(op[2]);
+	} else if (op[0] === "unmark") delete db.marks[op[1]];
+	else if (op[0] === "on" || op[0] === "notice") db[op[0]] = !!op[1];
+	else if (op[0] === "reasons") {
+		db.reasons = pnCleanReasons(op[1]);
+		for (var acc in db.marks) {
+			var m = db.marks[acc], name = m.r && (op[2] || {})[m.r];
+			if (name) m.rn = pnText(name, PN_LIMIT.name);
+		}
+	}
+	return db;
+}
+
+// data read from storage, also of the mod's older version (marks without reasons, "toast" for "notice")
+function pnClean(db) {
+	var e = pnEmpty();
+	if (!db || typeof db !== "object") return e;
+	if (typeof db.ver === "number") e.ver = db.ver;
+	if (db.on === false || (db.cfg && db.cfg.on === false)) e.on = false;
+	if (db.notice === false || (db.notice === undefined && db.toast === false)) e.notice = false;
+	if (Array.isArray(db.reasons)) e.reasons = pnCleanReasons(db.reasons);
+	for (var acc in db.marks && typeof db.marks === "object" ? db.marks : {}) {
+		var m = db.marks[acc];
+		if (/^\d+$/.test(acc) && m && typeof m === "object") e.marks[acc] = pnCleanMark(m);
+	}
+	return e;
+}
+
+
+function next() {
+	var item = queue.shift();
+	if (!item) { busy = false; return; }
+	busy = true;
+	seq++;
+	document.title = item.job.prefix + JSON.stringify({ q: item.job.req, s: seq, f: item.fin ? 1 : 0, d: item.data });
+	setTimeout(next, SPACING_MS);
+}
+
+function Job(params) {
+	this.P = params;
+	this.prefix = params.get("p") || "";
+	this.req = Number(params.get("q"));
+}
+
+Job.prototype.send = function (data, fin) {
+	if (current !== this) return;
+	queue.push({ job: this, data: data, fin: fin });
+	if (!busy) next();
+};
+
+function read(key) {
+	try { return JSON.parse(localStorage.getItem(key) || "null"); } catch (e) { return null; }
+}
+
+// the data; a list of the mod's older version is taken over (and left where it is), a broken value gives the one before
+function load() {
+	return pnClean(read(KEY) || read(PREV_KEY) || read(OLD_KEY));
+}
+
+function save(db) {
+	var old = localStorage.getItem(KEY);
+	if (old && read(KEY)) localStorage.setItem(PREV_KEY, old);
+	localStorage.setItem(KEY, JSON.stringify(db));
+}
+
+var jobs = {
+	// the whole data in pieces (k: "c", i of n), or "same" when the game already holds this version
+	get: function (job) {
+		var db = load();
+		if (String(db.ver) === job.P.get("have")) return job.send({ k: "same", ver: db.ver }, 1);
+		var text = JSON.stringify(db), n = Math.max(1, Math.ceil(text.length / MAX_MESSAGE));
+		for (var i = 0; i < n; i++) job.send({ k: "c", i: i, n: n, t: text.substr(i * MAX_MESSAGE, MAX_MESSAGE) }, i === n - 1 ? 1 : 0);
+	},
+	put: function (job) {
+		var ops;
+		try { ops = JSON.parse(job.P.get("ops") || "[]"); } catch (e) { return job.send({ k: "e", e: "bad ops" }, 1); }
+		var db = load(), before = db.ver;
+		ops.forEach(function (op) { pnApply(db, op); });
+		db.ver = before + 1;
+		try { save(db); } catch (e) { return job.send({ k: "e", e: "storage: " + e }, 1); }
+		job.send({ k: "ok", ver: db.ver, was: before }, 1);
+	}
+};
+
+function start() {
+	var job = new Job(new URLSearchParams(location.hash.slice(1) || location.search.slice(1)));
+	if (current && current.req === job.req && current.prefix === job.prefix) return;
+	current = job;
+	queue = queue.filter(function (item) { return item.job === job; });
+	(jobs[job.P.get("op")] || function () { job.send({ k: "e", e: "unknown op" }, 1); })(job);
+}
+
+window.addEventListener("hashchange", start);
+start();
+</script>

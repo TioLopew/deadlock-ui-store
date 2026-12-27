@@ -1,0 +1,12 @@
+<!doctype html><meta charset="utf-8"><title>-</title>
+<script>
+// Keeps the window's settings (place, size, ...) in this browser's storage; nothing is sent anywhere.
+function go() {
+	try {
+		if (location.hash.length > 1) localStorage.setItem("tt_cfg", decodeURIComponent(location.hash.slice(1)));
+		document.title = "TTS" + (localStorage.getItem("tt_cfg") || "{}");
+	} catch (e) { document.title = "TTS{}"; }
+}
+addEventListener("hashchange", go);
+go();
+</script>

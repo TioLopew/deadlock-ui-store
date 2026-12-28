@@ -13,7 +13,8 @@ var queue = [], busy = false, seq = 0, current = null;
 
 // The mod's data and the changes made to it. The same code runs in the game (PN) and in the store page (notes.html);
 // build.py / publish_store.py paste it into both.
-//   marks:   account -> { n: name, h: hero, t: time, r: reason id, rn: the reason's name when marked, c: comment }
+//   marks:   account -> { n: name, h: hero, t: time, r: reason id, rn: the reason's name when marked, c: comment,
+//            rs: with several reasons all of them [{ i: id, n: name when marked }] (r, rn: the first, for older versions) }
 //   reasons: [{ id, name }] in the user's order; an empty name: one of the mod's own, shown in the game's language
 //   on: the mod is switched on; notice: the card at match start; ver: bumped by the store page on every save
 var PN_LIMIT = { name: 32, comment: 200, reasons: 12 };
@@ -41,11 +42,28 @@ function pnCleanReasons(list) {
 	return out;
 }
 
+function pnReasonId(v) {
+	return String(v || "").replace(/\W/g, "").substring(0, 24);
+}
+
 function pnCleanMark(m) {
-	return {
-		n: pnText(m.n, 64), h: pnText(m.h, 40), t: Number(m.t) || 0, r: String(m.r || "").replace(/\W/g, "").substring(0, 24),
+	var out = {
+		n: pnText(m.n, 64), h: pnText(m.h, 40), t: Number(m.t) || 0, r: pnReasonId(m.r),
 		rn: pnText(m.rn, PN_LIMIT.name), c: pnText(m.c, PN_LIMIT.comment)
 	};
+	var seen = {}, rs = [];
+	(Array.isArray(m.rs) ? m.rs : []).forEach(function (x) {
+		var id = x && pnReasonId(x.i);
+		if (!id || seen["_" + id] || rs.length >= PN_LIMIT.reasons) return;
+		seen["_" + id] = 1;
+		rs.push({ i: id, n: pnText(x.n, PN_LIMIT.name) });
+	});
+	if (rs.length) {
+		out.r = rs[0].i;
+		out.rn = rs[0].n;
+	}
+	if (rs.length > 1) out.rs = rs;
+	return out;
 }
 
 // one change: ["mark", acc, entry] / ["unmark", acc] / ["on" | "notice", bool] /
@@ -60,6 +78,9 @@ function pnApply(db, op) {
 		for (var acc in db.marks) {
 			var m = db.marks[acc], name = m.r && (op[2] || {})[m.r];
 			if (name) m.rn = pnText(name, PN_LIMIT.name);
+			(m.rs || []).forEach(function (x) {
+				if ((op[2] || {})[x.i]) x.n = pnText(op[2][x.i], PN_LIMIT.name);
+			});
 		}
 	}
 	return db;
